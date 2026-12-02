@@ -66,6 +66,10 @@ if (isProd && data.EMAIL_REDIRECT_TO) {
   throw new Error('EMAIL_REDIRECT_TO sends every employee\'s email to one inbox and is for testing only; remove it in production');
 }
 
+if (isProd && data.COOKIE_SECURE === 'false') {
+  throw new Error('COOKIE_SECURE=false sends session cookies over plain HTTP; remove it in production');
+}
+
 /**
  * Vercel tells each deployment its own address: production gets the project's production domain,
  * every other deployment gets its branch address, which stays the same across pushes to that branch.
@@ -85,3 +89,21 @@ export const env = {
   corsOrigins: [...new Set((data.CORS_ORIGINS || ownOrigins.join(',')).split(',').map((o) => o.trim()).filter(Boolean))],
   cookieSecure: data.COOKIE_SECURE === undefined || data.COOKIE_SECURE === '' ? isProd : data.COOKIE_SECURE === 'true',
 };
+
+/**
+ * Production settings whose absence quietly switches a protection off. Logged loudly at start-up,
+ * not fatal, so a missing optional service does not take the whole site down.
+ */
+export function productionConfigWarnings(e: typeof env = env, onVercel = Boolean(process.env.VERCEL)): string[] {
+  if (!e.isProd) return [];
+  const warnings: string[] = [];
+  if (!e.SMTP_HOST) warnings.push('SMTP_HOST is not set: sign-in codes, password resets and notifications cannot be emailed, so nobody can sign in.');
+  if (!e.FIELD_ENCRYPTION_KEY) warnings.push('FIELD_ENCRYPTION_KEY is not set: bank details cannot be saved.');
+  if (onVercel && !e.CRON_SECRET) warnings.push('CRON_SECRET is not set: scheduled jobs (accruals, reminders, expiries) do not run.');
+  if (onVercel && e.TRUST_PROXY < 1) warnings.push('TRUST_PROXY is 0 on Vercel: every visitor shares the proxy address, so rate limits and audit IPs are wrong. Set TRUST_PROXY=1.');
+  if (!onVercel && !e.ORIGIN_SECRET) warnings.push('ORIGIN_SECRET is not set: the API can be called directly, bypassing the front-end proxy.');
+  if (!e.CLAMAV_HOST) warnings.push('CLAMAV_HOST is not set: uploads get the built-in content checks only, with no virus-signature scan.');
+  if (new Set(e.JWT_ACCESS_SECRET).size < 16) warnings.push('JWT_ACCESS_SECRET looks low in randomness: use a random value of 48+ characters (openssl rand -base64 48).');
+  if (!/^https:\/\//.test(e.APP_URL)) warnings.push(`APP_URL ${e.APP_URL} is not https: links in emails and secure cookies will not work as expected.`);
+  return warnings;
+}

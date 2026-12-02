@@ -7,11 +7,13 @@ import { logger } from '../config/logger';
 import { permissionsFor } from '../constants';
 import { JWT_ISSUER } from '../middleware/auth';
 import { Employee } from '../models/Employee';
-import { PasswordResetToken, Session } from '../models/Session';
+import { ILoginChallenge, LoginChallenge, LoginThrottle, PasswordResetToken, Session } from '../models/Session';
 import { IUser, User } from '../models/User';
 import { AppError, unauthorized, unprocessable } from '../utils/errors';
 import { audit, RequestContext } from './audit';
 import { sendEmail } from './email';
+import { hashOtp, maskEmail, newOtp, otpDelivery, otpMatches } from './otp';
+import { passwordProblem, PasswordOwner } from './passwordPolicy';
 import { getSettings } from './settings';
 
 const ARGON_OPTIONS = { type: argon2.argon2id as 2, memoryCost: env.isTest ? 2 ** 12 : 2 ** 16, timeCost: env.isTest ? 2 : 3, parallelism: 1 };
@@ -29,10 +31,18 @@ const newToken = () => randomBytes(32).toString('base64url');
 let dummyHash: Promise<string> | null = null;
 const getDummyHash = () => (dummyHash ??= hashPassword(randomBytes(16).toString('hex')));
 
-export async function assertPasswordStrength(password: string): Promise<void> {
+export async function assertPasswordStrength(password: string, owner: PasswordOwner = {}): Promise<void> {
   const { security } = await getSettings();
   if (password.length < security.minPasswordLength) throw unprocessable(`Password must be at least ${security.minPasswordLength} characters`, 'WEAK_PASSWORD');
-  if (!/[A-Za-z]/.test(password) || !/\d/.test(password)) throw unprocessable('Password must contain letters and numbers', 'WEAK_PASSWORD');
+  const problem = passwordProblem(password, owner);
+  if (problem) throw unprocessable(problem, 'WEAK_PASSWORD');
+}
+
+/** The name and email a password must not contain. */
+async function ownerOf(userId: Types.ObjectId): Promise<PasswordOwner> {
+  const user = await User.findById(userId).select('email employee').lean<IUser>();
+  const employee = user?.employee ? await Employee.findById(user.employee).select('fullName').lean<{ fullName: string }>() : null;
+  return { email: user?.email, name: employee?.fullName };
 }
 
 export function signAccessToken(userId: Types.ObjectId, sessionId: Types.ObjectId): string {
@@ -49,35 +59,182 @@ export interface IssuedTokens {
   refreshToken: string;
 }
 
-const INVALID_LOGIN = 'Invalid email or password, or the account is temporarily locked';
+const INVALID_LOGIN = 'Invalid email or password';
+const CHALLENGE_EXPIRED = 'Your sign-in has expired. Enter your email and password again.';
 
-export async function login(ctx: RequestContext, email: string, password: string, userAgent?: string): Promise<IssuedTokens & { user: IUser }> {
+/** How long the person has, after the password, to get and enter a code. */
+const CHALLENGE_TTL_MS = 10 * 60_000;
+export const OTP_TTL_MINUTES = 5;
+export const OTP_RESEND_SECONDS = 30;
+const MAX_OTP_SENDS = 5;
+export const MAX_OTP_ATTEMPTS = 5;
+
+function lockedError(lockUntil: Date): AppError {
+  const seconds = Math.max(1, Math.ceil((lockUntil.getTime() - Date.now()) / 1000));
+  const minutes = Math.ceil(seconds / 60);
+  return new AppError(423, 'ACCOUNT_LOCKED', `Too many failed attempts. Try again in ${minutes} minute${minutes === 1 ? '' : 's'}.`, undefined, {
+    lockedUntil: lockUntil.toISOString(),
+    retryAfterSeconds: seconds,
+  });
+}
+
+const challengeExpired = () => unauthorized(CHALLENGE_EXPIRED, 'LOGIN_CHALLENGE_EXPIRED');
+
+export interface LoginChallengeResult {
+  challengeToken: string;
+  expiresAt: string;
+  /** Where the code will go: the account's email, partly hidden. */
+  destination: string;
+}
+
+/**
+ * Step one of signing in. A correct password does not sign anyone in: it opens a short-lived
+ * challenge that a one-time code, sent to the account's email, must complete.
+ */
+export async function login(ctx: RequestContext, email: string, password: string, userAgent?: string): Promise<LoginChallengeResult> {
   const user = await User.findOne({ email: email.toLowerCase() }).select('+passwordHash').lean<IUser>();
+  const settings = await getSettings();
   if (!user) {
     await argon2.verify(await getDummyHash(), password);
-    throw unauthorized(INVALID_LOGIN, 'INVALID_CREDENTIALS');
+    return unknownEmailFailure(ctx, email, settings.security);
   }
 
-  const settings = await getSettings();
   const valid = await argon2.verify(user.passwordHash, password);
-  const locked = user.lockUntil && user.lockUntil > new Date();
 
-  if (locked || !valid || !user.isActive) {
-    if (!locked && !valid) {
-      const updated = await User.findByIdAndUpdate(user._id, { $inc: { failedLoginAttempts: 1 } }, { returnDocument: 'after' }).lean<IUser>();
-      if ((updated?.failedLoginAttempts ?? 0) >= settings.security.maxFailedLogins) {
-        await User.updateOne({ _id: user._id }, {
-          lockUntil: new Date(Date.now() + settings.security.lockoutMinutes * 60_000),
-          failedLoginAttempts: 0,
-        });
-        await audit(ctx, { action: 'ACCOUNT_LOCKED', category: 'SECURITY', entityType: 'User', entityId: user._id, actorEmail: user.email, summary: 'Locked after repeated failed logins' });
-      }
-    }
+  if (!user.isActive) {
+    await audit(ctx, { action: 'LOGIN_FAILED', category: 'SECURITY', entityType: 'User', entityId: user._id, actorEmail: user.email, summary: 'Inactive account' });
+    throw unauthorized(INVALID_LOGIN, 'INVALID_CREDENTIALS');
+  }
+  // While locked, even the right password is refused, and the attempt does not extend the lock.
+  if (user.lockUntil && user.lockUntil > new Date()) {
+    await audit(ctx, { action: 'LOGIN_FAILED', category: 'SECURITY', entityType: 'User', entityId: user._id, actorEmail: user.email, summary: 'Account locked' });
+    throw lockedError(user.lockUntil);
+  }
+
+  if (!valid) {
+    const updated = await User.findByIdAndUpdate(user._id, { $inc: { failedLoginAttempts: 1 } }, { returnDocument: 'after' }).lean<IUser>();
     await audit(ctx, { action: 'LOGIN_FAILED', category: 'SECURITY', entityType: 'User', entityId: user._id, actorEmail: user.email });
+    const failures = updated?.failedLoginAttempts ?? 0;
+    if (failures >= settings.security.maxFailedLogins) {
+      const lockUntil = new Date(Date.now() + settings.security.lockoutMinutes * 60_000);
+      await User.updateOne({ _id: user._id }, { lockUntil, failedLoginAttempts: 0 });
+      await LoginChallenge.updateMany({ user: user._id, consumedAt: null }, { consumedAt: new Date() });
+      await audit(ctx, { action: 'ACCOUNT_LOCKED', category: 'SECURITY', entityType: 'User', entityId: user._id, actorEmail: user.email, summary: 'Locked after repeated failed logins' });
+      notifyLocked(user.email, settings.security.lockoutMinutes);
+      throw lockedError(lockUntil);
+    }
+    // Same answer as an unknown email, so the response does not reveal which accounts exist.
     throw unauthorized(INVALID_LOGIN, 'INVALID_CREDENTIALS');
   }
 
-  await User.updateOne({ _id: user._id }, { failedLoginAttempts: 0, lockUntil: null, lastLoginAt: new Date() });
+  await User.updateOne({ _id: user._id }, { failedLoginAttempts: 0, lockUntil: null });
+  const challengeToken = newToken();
+  const expiresAt = new Date(Date.now() + CHALLENGE_TTL_MS);
+  await LoginChallenge.create({
+    user: user._id,
+    tokenHash: hashToken(challengeToken),
+    expiresAt,
+    userAgent: userAgent?.slice(0, 300) ?? null,
+    ip: ctx.ip ?? null,
+  });
+  await audit(ctx, { action: 'LOGIN_PASSWORD_OK', category: 'SECURITY', entityType: 'User', entityId: user._id, actorEmail: user.email, summary: 'Password accepted; waiting for one-time code' });
+
+  return { challengeToken, expiresAt: expiresAt.toISOString(), destination: maskEmail(user.email) };
+}
+
+/**
+ * A wrong password for an email with no account. It is counted and locked exactly like a real account,
+ * with the same number of writes, so neither the answer nor its timing shows whether the account exists.
+ */
+async function unknownEmailFailure(ctx: RequestContext, email: string, security: { maxFailedLogins: number; lockoutMinutes: number }): Promise<never> {
+  const emailHash = hashToken(email.trim().toLowerCase());
+  const now = new Date();
+  const lockMs = security.lockoutMinutes * 60_000;
+  const existing = await LoginThrottle.findOne({ emailHash }).lean();
+  if (existing?.lockUntil && existing.lockUntil > now) {
+    await audit(ctx, { action: 'LOGIN_FAILED', category: 'SECURITY', entityType: 'User', actorEmail: email, summary: 'Account locked' });
+    throw lockedError(existing.lockUntil);
+  }
+  const updated = await LoginThrottle.findOneAndUpdate(
+    { emailHash },
+    { $inc: { failures: 1 }, $set: { lockUntil: null, expiresAt: new Date(now.getTime() + Math.max(lockMs, 60 * 60_000)) } },
+    { upsert: true, returnDocument: 'after' },
+  ).lean();
+  await audit(ctx, { action: 'LOGIN_FAILED', category: 'SECURITY', entityType: 'User', actorEmail: email, summary: 'Unknown email' });
+  if ((updated?.failures ?? 0) >= security.maxFailedLogins) {
+    const lockUntil = new Date(now.getTime() + lockMs);
+    await LoginThrottle.updateOne({ emailHash }, { failures: 0, lockUntil, expiresAt: new Date(lockUntil.getTime() + 60_000) });
+    throw lockedError(lockUntil);
+  }
+  throw unauthorized(INVALID_LOGIN, 'INVALID_CREDENTIALS');
+}
+
+/** Tells the owner their account was locked, in case it was not them. Not awaited, so the answer's timing stays the same. */
+function notifyLocked(to: string, minutes: number) {
+  void sendEmail({
+    to,
+    subject: 'Your WorkNest account was locked',
+    text: `Someone entered the wrong password for your WorkNest account several times, so sign-in is paused for ${minutes} minutes.\n\nIf this was you, wait and try again, or reset your password. If it was not you, reset your password now and tell HR. HR can also unlock your account.`,
+  }).catch((err) => logger.warn({ err }, 'Lockout email failed'));
+}
+
+async function openChallenge(challengeToken: string) {
+  const challenge = await LoginChallenge.findOne({ tokenHash: hashToken(challengeToken), consumedAt: null, expiresAt: { $gt: new Date() } }).lean<ILoginChallenge>();
+  if (!challenge) throw challengeExpired();
+  const user = await User.findById(challenge.user).lean<IUser>();
+  if (!user?.isActive) throw challengeExpired();
+  if (user.lockUntil && user.lockUntil > new Date()) throw lockedError(user.lockUntil);
+  return { challenge, user };
+}
+
+export interface OtpSent {
+  destination: string;
+  resendAt: string;
+  codeExpiresAt: string;
+}
+
+/** Step two: email a code. A new code replaces the last one, and resending waits 30 seconds. */
+export async function sendLoginOtp(ctx: RequestContext, challengeToken: string): Promise<OtpSent> {
+  const { challenge, user } = await openChallenge(challengeToken);
+
+  const destination = maskEmail(user.email);
+
+  if (challenge.sendCount >= MAX_OTP_SENDS) {
+    await LoginChallenge.updateOne({ _id: challenge._id }, { consumedAt: new Date() });
+    throw new AppError(429, 'OTP_SEND_LIMIT', 'Too many codes requested. Enter your email and password again.');
+  }
+
+  const now = new Date();
+  const code = newOtp();
+  const codeExpiresAt = new Date(now.getTime() + OTP_TTL_MINUTES * 60_000);
+  // Claimed atomically, so two quick clicks cannot both send.
+  const claimed = await LoginChallenge.findOneAndUpdate(
+    {
+      _id: challenge._id,
+      consumedAt: null,
+      sendCount: { $lt: MAX_OTP_SENDS },
+      $or: [{ lastSentAt: null }, { lastSentAt: { $lte: new Date(now.getTime() - OTP_RESEND_SECONDS * 1000) } }],
+    },
+    { $set: { channel: 'EMAIL', codeHash: hashOtp(challenge._id, code), codeExpiresAt, lastSentAt: now }, $inc: { sendCount: 1 } },
+    { returnDocument: 'after' },
+  ).lean<ILoginChallenge>();
+  if (!claimed) {
+    const latest = await LoginChallenge.findById(challenge._id).select('lastSentAt').lean<ILoginChallenge>();
+    const resendAt = new Date((latest?.lastSentAt ?? now).getTime() + OTP_RESEND_SECONDS * 1000);
+    const wait = Math.max(1, Math.ceil((resendAt.getTime() - Date.now()) / 1000));
+    throw new AppError(429, 'OTP_RESEND_WAIT', `Wait ${wait} seconds before asking for another code.`, undefined, { resendAt: resendAt.toISOString() });
+  }
+
+  if (!(await otpDelivery.deliver(user.email, code, OTP_TTL_MINUTES))) {
+    // Nothing reached the person, so they may try again straight away.
+    await LoginChallenge.updateOne({ _id: challenge._id }, { codeHash: null, codeExpiresAt: null, lastSentAt: null });
+    throw new AppError(503, 'OTP_DELIVERY_FAILED', 'We could not send the email. Please try again in a moment.');
+  }
+  await audit(ctx, { action: 'LOGIN_OTP_SENT', category: 'SECURITY', entityType: 'User', entityId: user._id, actorEmail: user.email, summary: 'Code sent by email' });
+  return { destination, resendAt: new Date(now.getTime() + OTP_RESEND_SECONDS * 1000).toISOString(), codeExpiresAt: codeExpiresAt.toISOString() };
+}
+
+async function startSession(ctx: RequestContext, user: IUser, userAgent?: string | null): Promise<IssuedTokens> {
   const refreshToken = newToken();
   const session = await Session.create({
     user: user._id,
@@ -86,8 +243,50 @@ export async function login(ctx: RequestContext, email: string, password: string
     userAgent: userAgent?.slice(0, 300) ?? null,
     ip: ctx.ip ?? null,
   });
-  await audit(ctx, { action: 'LOGIN_SUCCESS', category: 'SECURITY', entityType: 'User', entityId: user._id, actorEmail: user.email });
-  return { accessToken: signAccessToken(user._id, session._id), refreshToken, user };
+  return { accessToken: signAccessToken(user._id, session._id), refreshToken };
+}
+
+/** Step three: the right code, in time, completes the sign-in. Five wrong codes end the challenge. */
+export async function verifyLoginOtp(ctx: RequestContext, challengeToken: string, code: string, userAgent?: string): Promise<IssuedTokens & { user: IUser }> {
+  const now = new Date();
+  const tokenHash = hashToken(challengeToken);
+  // Counting the attempt before checking it means parallel guesses cannot exceed the limit.
+  const challenge = await LoginChallenge.findOneAndUpdate(
+    { tokenHash, consumedAt: null, expiresAt: { $gt: now }, codeHash: { $ne: null }, attempts: { $lt: MAX_OTP_ATTEMPTS } },
+    { $inc: { attempts: 1 } },
+    { returnDocument: 'after' },
+  ).lean<ILoginChallenge>();
+  if (!challenge) {
+    const waiting = await LoginChallenge.exists({ tokenHash, consumedAt: null, expiresAt: { $gt: now }, codeHash: null });
+    if (waiting) throw unprocessable('Ask for a code first.', 'OTP_NOT_SENT');
+    throw challengeExpired();
+  }
+
+  const user = await User.findById(challenge.user).lean<IUser>();
+  if (!user?.isActive) throw challengeExpired();
+  if (user.lockUntil && user.lockUntil > now) throw lockedError(user.lockUntil);
+
+  if (!otpMatches(challenge._id, code, challenge.codeHash!)) {
+    const left = MAX_OTP_ATTEMPTS - challenge.attempts;
+    await audit(ctx, { action: 'LOGIN_OTP_FAILED', category: 'SECURITY', entityType: 'User', entityId: user._id, actorEmail: user.email });
+    if (left <= 0) {
+      await LoginChallenge.updateOne({ _id: challenge._id }, { consumedAt: now });
+      throw unauthorized('Too many wrong codes. Enter your email and password again.', 'LOGIN_CHALLENGE_EXPIRED');
+    }
+    throw new AppError(401, 'INVALID_OTP', `That code is not right. ${left} attempt${left === 1 ? '' : 's'} left.`, undefined, { attemptsLeft: left });
+  }
+  if (!challenge.codeExpiresAt || challenge.codeExpiresAt <= now) {
+    throw new AppError(401, 'OTP_CODE_EXPIRED', 'This code has expired. Ask for a new one.');
+  }
+
+  // A code works once, even if it is submitted twice at the same moment.
+  const won = await LoginChallenge.findOneAndUpdate({ _id: challenge._id, consumedAt: null }, { consumedAt: now }).lean();
+  if (!won) throw challengeExpired();
+
+  await User.updateOne({ _id: user._id }, { failedLoginAttempts: 0, lockUntil: null, lastLoginAt: now });
+  const tokens = await startSession(ctx, user, userAgent ?? challenge.userAgent);
+  await audit(ctx, { action: 'LOGIN_SUCCESS', category: 'SECURITY', entityType: 'User', entityId: user._id, actorEmail: user.email, summary: 'Verified by email code' });
+  return { ...tokens, user };
 }
 
 /** Rotates the refresh token. A replay of an already-used token revokes the session. */
@@ -163,7 +362,10 @@ export async function forgotPassword(ctx: RequestContext, email: string): Promis
 }
 
 export async function resetPassword(ctx: RequestContext, token: string, password: string): Promise<void> {
-  await assertPasswordStrength(password);
+  // Checked before the link is used up, so a refused password can be corrected with the same link.
+  const pending = await PasswordResetToken.findOne({ tokenHash: hashToken(token), usedAt: null, expiresAt: { $gt: new Date() } }).lean();
+  if (!pending) throw new AppError(400, 'INVALID_RESET_TOKEN', 'This link is invalid or has expired');
+  await assertPasswordStrength(password, await ownerOf(pending.user));
   // Claiming the token atomically means it works once even under concurrent submissions.
   const record = await PasswordResetToken.findOneAndUpdate(
     { tokenHash: hashToken(token), usedAt: null, expiresAt: { $gt: new Date() } },
@@ -183,7 +385,7 @@ export async function changePassword(ctx: RequestContext, current: string, next:
   const userId = ctx.auth!.userId;
   const user = await User.findById(userId).select('+passwordHash').lean<IUser>();
   if (!user || !(await argon2.verify(user.passwordHash, current))) throw unprocessable('The current password is incorrect', 'INVALID_PASSWORD');
-  await assertPasswordStrength(next);
+  await assertPasswordStrength(next, await ownerOf(userId));
   await User.updateOne({ _id: userId }, { passwordHash: await hashPassword(next), passwordChangedAt: new Date(), mustChangePassword: false });
   // Every other device is signed out; this session stays.
   await Session.updateMany({ user: userId, revokedAt: null, _id: { $ne: ctx.auth!.sessionId } }, { revokedAt: new Date(), revokedReason: 'PASSWORD_CHANGED' });

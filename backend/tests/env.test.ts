@@ -48,3 +48,34 @@ describe('Cloudinary settings', () => {
     expect(validCloudName('')).toBe(false);
   });
 });
+
+describe('production security settings', () => {
+  const prod = { NODE_ENV: 'production', JWT_ACCESS_SECRET: 'Xq9#vL2$kP7@mN4!rT8%wZ1^bH6&cJ3*', APP_URL: 'https://hr.example.com' };
+  const warningsFor = async (vars: Record<string, string>, onVercel = false) => {
+    vi.resetModules();
+    for (const [k, v] of Object.entries({ ...prod, ...vars })) vi.stubEnv(k, v);
+    const mod = await import('../src/config/env.js');
+    return mod.productionConfigWarnings(mod.env, onVercel);
+  };
+
+  it('refuses to start with insecure cookies in production', async () => {
+    await expect(load({ ...prod, COOKIE_SECURE: 'false' })).rejects.toThrow(/COOKIE_SECURE/);
+  });
+
+  it('names every protection a missing setting switches off', async () => {
+    const warnings = await warningsFor({ SMTP_HOST: '', FIELD_ENCRYPTION_KEY: '', CLAMAV_HOST: '', ORIGIN_SECRET: '', CRON_SECRET: '' });
+    expect(warnings.join('\n')).toMatch(/SMTP_HOST/);
+    expect(warnings.join('\n')).toMatch(/FIELD_ENCRYPTION_KEY/);
+    expect(warnings.join('\n')).toMatch(/CLAMAV_HOST/);
+    expect(warnings.join('\n')).toMatch(/ORIGIN_SECRET/);
+    const vercel = await warningsFor({ TRUST_PROXY: '0', CRON_SECRET: '' }, true);
+    expect(vercel.join('\n')).toMatch(/TRUST_PROXY/);
+    expect(vercel.join('\n')).toMatch(/CRON_SECRET/);
+    expect(vercel.join('\n')).not.toMatch(/ORIGIN_SECRET/);
+  });
+
+  it('is quiet when production is fully configured, and outside production', async () => {
+    expect(await warningsFor({ SMTP_HOST: 'smtp.example.com', FIELD_ENCRYPTION_KEY: 'a'.repeat(64), CLAMAV_HOST: 'clamd', ORIGIN_SECRET: 's'.repeat(40), CRON_SECRET: 'c'.repeat(40), TRUST_PROXY: '1' })).toEqual([]);
+    expect(await warningsFor({ NODE_ENV: 'development', SMTP_HOST: '' })).toEqual([]);
+  });
+});

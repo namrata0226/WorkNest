@@ -11,7 +11,7 @@ export type LoginForm = z.infer<typeof loginSchema>;
 
 export const forgotSchema = z.object({ email: emailField });
 
-const passwordRule = z.string().min(10, 'Use at least 10 characters').regex(/[A-Za-z]/, 'Include a letter').regex(/\d/, 'Include a number');
+const passwordRule = z.string().min(12, 'Use at least 12 characters').regex(/[A-Za-z]/, 'Include a letter').regex(/\d/, 'Include a number');
 
 export const resetSchema = z
   .object({ password: passwordRule, confirm: z.string() })

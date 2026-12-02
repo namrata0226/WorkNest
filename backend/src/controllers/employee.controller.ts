@@ -3,6 +3,7 @@ import { PERMISSIONS, ROLES } from '../constants';
 import { can, refuseOwnRecord } from '../middleware/auth';
 import { Employee, IEmployee } from '../models/Employee';
 import { Department, Location } from '../models/Org';
+import { IUser, User } from '../models/User';
 import { ctxOf, audit } from '../services/audit';
 import { createPasswordLink } from '../services/auth';
 import { emailConfigured, sendEmail } from '../services/email';
@@ -46,7 +47,24 @@ export const getOne: RequestHandler = async (req, res) => {
   if (!isSelf && !can(auth, PERMISSIONS.EMPLOYEES_READ)) throw notFound('Employee');
   const employee = await populateEmployee(Employee.findById(id)).lean<IEmployee>();
   if (!employee) throw notFound('Employee');
+  // HR sees whether sign-in is paused after failed attempts, so they can lift it.
+  if (can(auth, PERMISSIONS.EMPLOYEES_WRITE) && employee.user) {
+    const account = await User.findById(employee.user).select('lockUntil').lean<IUser>();
+    const lockedUntil = account?.lockUntil && account.lockUntil > new Date() ? account.lockUntil : null;
+    return ok(res, { ...employee, signInLockedUntil: lockedUntil });
+  }
   ok(res, employee);
+};
+
+/** Lifts a sign-in lockout early, for someone HR has confirmed is the real person. */
+export const unlockSignIn: RequestHandler = async (req, res) => {
+  const employee = await Employee.findById(req.valid.params.id).lean<IEmployee>();
+  if (!employee?.user) throw notFound('Employee account');
+  const result = await User.updateOne({ _id: employee.user, lockUntil: { $gt: new Date() } }, { lockUntil: null, failedLoginAttempts: 0 });
+  if (result.modifiedCount) {
+    await audit(ctxOf(req), { action: 'ACCOUNT_UNLOCKED', category: 'SECURITY', entityType: 'Employee', entityId: employee._id, summary: employee.email });
+  }
+  ok(res, { unlocked: result.modifiedCount > 0 });
 };
 
 export const create: RequestHandler = async (req, res) => {
