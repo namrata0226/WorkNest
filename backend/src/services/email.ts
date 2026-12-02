@@ -8,6 +8,9 @@ import { createHash, randomBytes } from 'crypto';
 import { EmailActionToken } from '../models/People';
 import { IUser, User } from '../models/User';
 
+/** Approve and Reject links in emails act without a sign-in, so they stay short-lived. */
+export const EMAIL_ACTION_TTL_HOURS = 48;
+
 const MAX_ATTEMPTS = 5;
 let transport: Transporter | null = null;
 
@@ -25,7 +28,7 @@ function getTransport(): Transporter | null {
 
 async function createEmailActionToken(user: Types.ObjectId, kind: EmailActionKind, target: Types.ObjectId): Promise<string> {
   const token = randomBytes(32).toString('base64url');
-  await EmailActionToken.create({ tokenHash: createHash('sha256').update(token).digest('hex'), user, kind, target, expiresAt: new Date(Date.now() + 7 * 86_400_000) });
+  await EmailActionToken.create({ tokenHash: createHash('sha256').update(token).digest('hex'), user, kind, target, expiresAt: new Date(Date.now() + EMAIL_ACTION_TTL_HOURS * 3_600_000) });
   return token;
 }
 
@@ -41,7 +44,7 @@ export function renderNotificationEmail(n: { title: string; message: string; lin
   const actionUrl = (decision: string) => new URL(`/email-action?token=${encodeURIComponent(n.actionToken!)}&decision=${decision}`, env.APP_URL).href;
   const buttonStyle = 'display:inline-block;padding:10px 18px;border-radius:6px;font-weight:600;text-decoration:none;margin-right:8px';
   const decisions = n.actionToken
-    ? `<p style="margin:24px 0 0"><a href="${escapeHtml(actionUrl('approve'))}" style="${buttonStyle};background:#0f5c55;color:#ffffff">Approve</a><a href="${escapeHtml(actionUrl('reject'))}" style="${buttonStyle};background:#ffffff;color:#0f5c55;border:1px solid #0f5c55">Reject</a></p><p style="margin:8px 0 0;font-size:12px;color:#6b7280">Each opens a page to confirm your decision. These buttons work once, for 7 days. Do not forward this email, as anyone with it can use them.</p>`
+    ? `<p style="margin:24px 0 0"><a href="${escapeHtml(actionUrl('approve'))}" style="${buttonStyle};background:#0f5c55;color:#ffffff">Approve</a><a href="${escapeHtml(actionUrl('reject'))}" style="${buttonStyle};background:#ffffff;color:#0f5c55;border:1px solid #0f5c55">Reject</a></p><p style="margin:8px 0 0;font-size:12px;color:#6b7280">Each opens a page to confirm your decision. These buttons work once, for 48 hours. Do not forward this email, as anyone with it can use them.</p>`
     : '';
   const button = url
     ? `<p style="margin:24px 0 8px"><a href="${escapeHtml(url)}" style="display:inline-block;background:#0f5c55;color:#ffffff;padding:10px 18px;border-radius:6px;font-weight:600;text-decoration:none">${action}</a></p>`

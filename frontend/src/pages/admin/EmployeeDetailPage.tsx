@@ -6,7 +6,7 @@ import { useAuth } from '../../context/AuthContext';
 import { useFetch } from '../../hooks/useFetch';
 import { useInfiniteFetch } from '../../hooks/useInfiniteFetch';
 import type { BalanceRow, Employee, LedgerRow, LeaveRequest } from '../../types';
-import { currentYear, formatDate, formatRange } from '../../utils/date';
+import { currentYear, formatDate, formatDateTime, formatRange } from '../../utils/date';
 import { titleCase } from '../../utils/labels';
 import { BalanceTable, LedgerTable, yearOptions } from '../BalancesPage';
 import { AdjustBalanceModal } from './BalancesAdminPage';
@@ -60,6 +60,16 @@ export function EmployeeDetailPage() {
     }
   };
 
+  const unlock = async () => {
+    try {
+      const res = await api.post(`/employees/${e._id}/unlock`);
+      toast(res.data.data.unlocked ? `${e.fullName} can sign in again` : 'Sign-in was not locked');
+      await employee.reload();
+    } catch (err) {
+      toast(errorMessage(err), 'error');
+    }
+  };
+
   const facts: [string, React.ReactNode][] = [
     ['Employee ID', e.employeeId], ['Email', e.email], ['Phone', e.phone ?? '—'], ['Gender', e.gender ? titleCase(e.gender) : 'Not recorded'], ['Team', e.department?.name ?? '—'],
     ['Designation', e.designation ?? '—'], ['Reporting manager', e.reportingManager ? <Link key="m" className="text-brand hover:underline" to={`/admin/employees/${e.reportingManager._id}`}>{e.reportingManager.fullName}</Link> : '—'],
@@ -73,6 +83,7 @@ export function EmployeeDetailPage() {
         subtitle={<StatusBadge status={e.employmentStatus} />}
         actions={can('employees:write') && (
           <>
+            {e.signInLockedUntil && <Button onClick={() => unlock()}>Unlock sign-in</Button>}
             <Button onClick={() => sendLink()}>Send password link</Button>
             <Button onClick={() => setEditing(true)}>Edit</Button>
             {!isSelf && (e.employmentStatus === 'INACTIVE'
@@ -81,6 +92,9 @@ export function EmployeeDetailPage() {
           </>
         )}
       />
+      {e.signInLockedUntil && can('employees:write') && (
+        <div className="mb-4"><Note tone="amber">Sign-in is locked until {formatDateTime(e.signInLockedUntil)} after repeated wrong passwords. Unlock it only once you have confirmed it was {e.fullName}.</Note></div>
+      )}
       <Card title="Profile">
         <dl className="grid gap-x-8 gap-y-2 text-[13px] sm:grid-cols-2">
           {facts.map(([label, value]) => (
@@ -103,7 +117,7 @@ export function EmployeeDetailPage() {
           actions={
             <div className="flex items-center gap-2">
               <Select aria-label="Year" className="py-1" value={year} onChange={(ev) => { setYear(Number(ev.target.value)); }}>
-                {yearOptions().map((y) => <option key={y} value={y}>{y}</option>)}
+                {yearOptions(e.joiningDate).map((y) => <option key={y} value={y}>{y}</option>)}
               </Select>
               {can('balances:adjust') && <Button small onClick={() => setAdjusting(true)}>Adjust balance</Button>}
             </div>

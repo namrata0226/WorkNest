@@ -2,7 +2,8 @@ import { formatDuration, formatReminder, formatTime, layoutLanes, monthGrid, shi
 import { periodError, periodLabel, periodParams, periodRange } from '../src/components/PeriodPicker';
 import { describe, expect, it } from 'vitest';
 import { addOneDay } from '../src/utils/calendar';
-import { days, formatDate, formatMonth, formatRange, toDateOnly } from '../src/utils/date';
+import { currentYear, days, formatDate, formatMonth, formatRange, toDateOnly } from '../src/utils/date';
+import { yearOptions } from '../src/pages/BalancesPage';
 import { adjustmentSchema, compOffSchema, employeeSchema, holidaySchema, leaveSchema, loginSchema, resetSchema } from '../src/validations';
 
 describe('date display', () => {
@@ -189,5 +190,22 @@ describe('calendar planner helpers', () => {
     expect([by.a.lane, by.a.lanes]).toEqual([0, 2]);
     expect([by.b.lane, by.b.lanes]).toEqual([1, 2]);
     expect([by.c.lane, by.c.lanes]).toEqual([0, 1]);
+  });
+});
+
+describe('balance year options', () => {
+  const y = currentYear();
+
+  it('runs from next year back to the joining year', () => {
+    expect(yearOptions(`${y - 5}-07-15`)).toEqual([y + 1, y, y - 1, y - 2, y - 3, y - 4, y - 5]);
+  });
+
+  it('shows next year and this year for someone who joined this year', () => {
+    expect(yearOptions(`${y}-02-01`)).toEqual([y + 1, y]);
+  });
+
+  it('falls back to the last few years without a joining date', () => {
+    expect(yearOptions(null)).toEqual([y + 1, y, y - 1, y - 2]);
+    expect(yearOptions()).toEqual([y + 1, y, y - 1, y - 2]);
   });
 });

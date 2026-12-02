@@ -127,7 +127,7 @@ Approvers: `leave:approve` holders may act on any step except a Super Admin step
 | GET `/attendance/team`, `/attendance/team/:employeeId` | Reporting manager | Direct reports only, read only |
 | GET `/calendar/team` | Self | `start`, `end`. Who is away, with no leave type or reason. |
 | GET `/insights/hr` | `reports:read` | Today, leave trends, frequent absences |
-| POST `/email-actions/preview`, `/email-actions/decide` | Token, rate limited | `{ token }`, and `decision`, `reason?` to decide. Single use, 7 days, re-checks the approver's rights. |
+| POST `/email-actions/preview`, `/email-actions/decide` | Token, rate limited | `{ token }`, and `decision`, `reason?` to decide. Single use, 48 hours, re-checks the approver's rights. |
 | GET `/employees/:id/avatar` | Any | A colleague's profile photo |
 | GET, PUT `/me/details` | Self | Bank, emergency contacts, address. Only the last 4 account digits are returned. |
 | GET `/employees/:id/details`, POST `.../details/reveal-bank` | `employee_private:read` | Audited |

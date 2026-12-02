@@ -63,6 +63,8 @@ export interface Employee {
   joiningDate: string;
   location?: Named | null;
   employmentStatus: 'ACTIVE' | 'ON_NOTICE' | 'INACTIVE';
+  /** Only for people who can edit employees: set while sign-in is paused after failed attempts. */
+  signInLockedUntil?: string | null;
   category: 'PERMANENT' | 'CONTRACT' | 'INTERN' | 'CONSULTANT';
   leavePolicy?: Named | null;
   avatarFile?: string | null;

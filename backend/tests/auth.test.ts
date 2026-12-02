@@ -3,7 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { env } from '../src/config/env';
 import { createApp } from '../src/app';
 import { REFRESH_COOKIE } from '../src/middleware/auth';
-import { AuditLog, Employee, LoginChallenge, PasswordResetToken, Session, User } from '../src/models';
+import { AuditLog, Employee, LoginChallenge, LoginThrottle, PasswordResetToken, Session, User } from '../src/models';
 import * as email from '../src/services/email';
 import { agentFor, app, completeLogin, makePerson, PASSWORD, sendCode, useDatabase } from './helpers';
 
@@ -66,6 +66,46 @@ describe('login', () => {
     // Trying again while locked does not push the unlock time back.
     expect(new Date(right.body.error.meta.lockedUntil).getTime()).toBe(unlockAt);
     expect(await AuditLog.exists({ action: 'ACCOUNT_LOCKED' })).toBeTruthy();
+  });
+
+  it('locks an unknown email exactly like a real account, so lockout cannot reveal who has an account', async () => {
+    const real = await makePerson();
+    const tryLogin = (email: string) => client().post('/api/auth/login').send({ email, password: 'wrong-password' });
+    const realStatuses: number[] = [];
+    const ghostStatuses: number[] = [];
+    for (let i = 0; i < 4; i++) {
+      realStatuses.push((await tryLogin(real.email)).status);
+      ghostStatuses.push((await tryLogin('Nobody.Here@test.local')).status);
+    }
+    expect(ghostStatuses).toEqual(realStatuses);
+    expect(ghostStatuses).toEqual([401, 401, 423, 423]);
+    const ghost = await tryLogin('nobody.here@test.local');
+    expect(ghost.body.error.message).toBe((await tryLogin(real.email)).body.error.message);
+    expect(ghost.body.error.meta.retryAfterSeconds).toBeGreaterThan(14 * 60);
+    // Only a hash of the email is kept.
+    expect(JSON.stringify(await LoginThrottle.find().lean())).not.toContain('nobody');
+  });
+
+  it('emails the owner when their account locks', async () => {
+    const p = await makePerson();
+    const sent = vi.spyOn(email, 'sendEmail').mockResolvedValue(true);
+    for (let i = 0; i < 3; i++) await client().post('/api/auth/login').send({ email: p.email, password: 'wrong-password' });
+    await vi.waitFor(() => expect(sent).toHaveBeenCalledWith(expect.objectContaining({ to: p.email, subject: 'Your WorkNest account was locked' })));
+    sent.mockRestore();
+  });
+
+  it('lets HR see and lift a lockout, and nobody else', async () => {
+    const p = await makePerson();
+    const hr = await agentFor((await makePerson({ role: 'HR_ADMIN' })).email);
+    const colleague = await agentFor((await makePerson()).email);
+    for (let i = 0; i < 3; i++) await client().post('/api/auth/login').send({ email: p.email, password: 'wrong-password' });
+    expect((await hr.get(`/api/employees/${p.employee._id}`)).body.data.signInLockedUntil).toBeTruthy();
+    expect((await colleague.post(`/api/employees/${p.employee._id}/unlock`)).status).toBe(403);
+    const res = await hr.post(`/api/employees/${p.employee._id}/unlock`);
+    expect(res.body.data.unlocked).toBe(true);
+    expect((await hr.get(`/api/employees/${p.employee._id}`)).body.data.signInLockedUntil).toBeNull();
+    expect((await completeLogin(client(), p.email)).status).toBe(200);
+    expect(await AuditLog.exists({ action: 'ACCOUNT_UNLOCKED' })).toBeTruthy();
   });
 
   it('unlocks by itself once the lock time has passed', async () => {
@@ -283,6 +323,19 @@ describe('password reset', () => {
     expect((await client().post('/api/auth/reset-password').send({ token: tokenOf(), password: 'Brand-new-pass-123' })).status).toBe(400);
   });
 
+  it('refuses common passwords and ones built from the person\'s name or email', async () => {
+    const p = await makePerson({ name: 'Ravindra Sharma' });
+    await client().post('/api/auth/forgot-password').send({ email: p.email });
+    for (const weak of ['Password1234', 'P@ssw0rd2026', 'Welcome@2026', 'Qwerty123456', 'Ravindra@2026']) {
+      const res = await client().post('/api/auth/reset-password').send({ token: tokenOf(), password: weak });
+      expect(res.status, weak).toBe(422);
+      expect(res.body.error.code).toBe('WEAK_PASSWORD');
+    }
+    const agent = await agentFor(p.email);
+    expect((await agent.post('/api/auth/change-password').send({ currentPassword: PASSWORD, newPassword: 'Sharma-family-2030' })).status).toBe(422);
+    expect((await client().post('/api/auth/reset-password').send({ token: tokenOf(), password: 'Blue-Kettle-Morning-7' })).status).toBe(200);
+  });
+
   it('rejects a weak password without burning the token', async () => {
     const p = await makePerson();
     await client().post('/api/auth/forgot-password').send({ email: p.email });
@@ -294,7 +347,9 @@ describe('password reset', () => {
 describe('API hardening', () => {
   it('rate limits login attempts', async () => {
     const limited = createApp({ rateLimits: { auth: 3 } });
-    const send = () => supertest(limited).post('/api/auth/login').set('X-Requested-With', 'WorkNest').send({ email: 'a@test.local', password: 'x' });
+    let n = 0;
+    // A different email each time, so this measures the per-address limit and not the per-account lockout.
+    const send = () => supertest(limited).post('/api/auth/login').set('X-Requested-With', 'WorkNest').send({ email: `spray${++n}@test.local`, password: 'x' });
     for (let i = 0; i < 3; i++) expect((await send()).status).toBe(401);
     const res = await send();
     expect(res.status).toBe(429);

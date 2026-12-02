@@ -4,7 +4,7 @@ import express, { Request, RequestHandler } from 'express';
 import mongoose from 'mongoose';
 import { createApp } from './app';
 import { connectDb } from './config/db';
-import { env } from './config/env';
+import { env, productionConfigWarnings } from './config/env';
 import { logger } from './config/logger';
 import { remindMissingPunches, runDailyJobs } from './jobs';
 import { errorHandler } from './middleware/error';
@@ -16,6 +16,9 @@ import { syncOutlookCalendars } from './services/outlookCalendar';
  * There is no node-cron here: emails go out straight after the request that caused them,
  * and daily work runs from Vercel Cron Jobs (see vercel.json).
  */
+
+// Logged once per cold start, where Vercel's function logs show it.
+for (const warning of productionConfigWarnings()) logger.warn(`Security setting: ${warning}`);
 
 let ready: Promise<void> | null = null;
 const ensureDb = (): Promise<void> => {

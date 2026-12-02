@@ -16,6 +16,7 @@ import { IStoredFile, StoredFile } from '../models/System';
 import { IUser, User } from '../models/User';
 import { AppError, conflict, notFound, unprocessable } from '../utils/errors';
 import { audit, RequestContext } from './audit';
+import { inspectContent } from './fileInspection';
 
 export const uploadRoot = () => path.resolve(env.UPLOAD_DIR);
 
@@ -162,6 +163,12 @@ type Upload = { buffer: Buffer; originalname: string; mimetype: string; size: nu
 
 export async function storeUpload(auth: AuthContext, file: Upload, purpose: IStoredFile['purpose'] = 'DOCUMENT') {
   const type = detectAllowedType(file.buffer, file.originalname, file.mimetype);
+  // Always runs, so active content is blocked even where no virus scanner is available (as on Vercel).
+  const inspection = inspectContent(file.buffer, type.mime);
+  if (!inspection.ok) {
+    await audit({ auth, ip: null }, { action: 'UPLOAD_BLOCKED', category: 'SECURITY', entityType: 'StoredFile', summary: `${safeDisplayName(file.originalname)}: ${inspection.reason}` });
+    throw unprocessable(inspection.reason, 'UNSAFE_FILE_CONTENT');
+  }
   const scanStatus = await scan(file.buffer);
   const storedName = `${randomUUID()}${type.exts[0]}`;
   const storage = await writeBytes(storedName, file.buffer, type.mime);

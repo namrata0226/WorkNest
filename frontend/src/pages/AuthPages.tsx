@@ -324,7 +324,7 @@ export function ResetPasswordPage() {
       ) : (
         <form className="space-y-3" onSubmit={handleSubmit(onSubmit)} noValidate>
           {error && <Note>{error}</Note>}
-          <Field label="New password" hint="At least 10 characters, with a letter and a number" error={errors.password?.message}>
+          <Field label="New password" hint="At least 12 characters with letters and numbers. Not a common password, your name or your email" error={errors.password?.message}>
             <PasswordInput autoComplete="new-password" autoFocus {...register('password')} />
           </Field>
           <Field label="Confirm password" error={errors.confirm?.message}>
@@ -463,7 +463,7 @@ export function AccountPage() {
           <form className="space-y-3" onSubmit={handleSubmit(onSubmit)} noValidate>
             {error && <Note>{error}</Note>}
             <Field label="Current password" error={errors.currentPassword?.message}><PasswordInput autoComplete="current-password" {...register('currentPassword')} /></Field>
-            <Field label="New password" hint="At least 10 characters, with a letter and a number" error={errors.newPassword?.message}><PasswordInput autoComplete="new-password" {...register('newPassword')} /></Field>
+            <Field label="New password" hint="At least 12 characters with letters and numbers. Not a common password, your name or your email" error={errors.newPassword?.message}><PasswordInput autoComplete="new-password" {...register('newPassword')} /></Field>
             <Field label="Confirm password" error={errors.confirm?.message}><PasswordInput autoComplete="new-password" {...register('confirm')} /></Field>
             <Button type="submit" variant="primary" loading={isSubmitting}>Change password</Button>
           </form>

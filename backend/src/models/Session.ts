@@ -102,3 +102,29 @@ const challengeSchema = new Schema<ILoginChallenge>(
 challengeSchema.index({ expiresAt: 1 }, { expireAfterSeconds: 60 * 60 });
 
 export const LoginChallenge = model<ILoginChallenge>('LoginChallenge', challengeSchema);
+
+/**
+ * Failed sign-ins for an email that has no account. Counting and locking these exactly like real
+ * accounts means the lockout response cannot be used to find out which emails exist.
+ * Only a hash of the email is kept.
+ */
+export interface ILoginThrottle {
+  _id: Types.ObjectId;
+  emailHash: string;
+  failures: number;
+  lockUntil: Date | null;
+  expiresAt: Date;
+}
+
+const throttleSchema = new Schema<ILoginThrottle>(
+  {
+    emailHash: { type: String, required: true, unique: true },
+    failures: { type: Number, default: 0 },
+    lockUntil: { type: Date, default: null },
+    expiresAt: { type: Date, required: true },
+  },
+  { timestamps: true, collection: 'loginThrottles' },
+);
+throttleSchema.index({ expiresAt: 1 }, { expireAfterSeconds: 0 });
+
+export const LoginThrottle = model<ILoginThrottle>('LoginThrottle', throttleSchema);

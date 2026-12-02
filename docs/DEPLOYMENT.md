@@ -112,16 +112,25 @@ Jobs run inside the server when `JOBS_ENABLED=true`: daily entitlements, accrual
 Handled by the application:
 
 - [x] Argon2id password hashing, lockout after failed sign-ins, and rate limiting that counts only failed sign-ins per IP address
+- [x] Unknown emails lock exactly like real accounts, so the lockout cannot reveal who has an account; the owner is emailed when their account locks, and HR can unlock it from the employee page
+- [x] Emailed one-time code after the password; codes and tokens stored only as hashes
+- [x] Passwords of 12+ characters (company setting) that are not common passwords, keyboard runs, or the person's name or email
 - [x] Short-lived access tokens, refresh rotation with reuse detection, server-side revocation
 - [x] `HttpOnly`, `Secure`, `SameSite=Strict` cookies, with no tokens in `localStorage`
 - [x] Permission checks on the server for every protected route; own-record scoping; `404` for records you may not see
 - [x] Strict request schemas (mass assignment), operator rejection (NoSQL injection), body size limits
 - [x] Helmet headers, explicit CORS allowlist, CSRF header check
 - [x] Upload checks by file content, random stored names, authorised downloads only
+- [x] Built-in upload inspection on every file: PDFs with scripts, auto-run actions, embedded files or encryption are refused (compressed streams included), and images with hidden data or code are refused. ClamAV adds virus signatures when configured
 - [x] Formula neutralisation in CSV and Excel exports
 - [x] No stack traces or database errors in responses; structured logs with secrets redacted
 
 Your responsibility at deployment:
+
+- [ ] At start-up the server logs a `Security setting:` warning for each protection that is switched off by a missing setting. Check the logs (on Vercel, the function logs) after each deploy and clear every warning. `COOKIE_SECURE=false` in production stops the server from starting.
+- [ ] In production set `SMTP_*` (sign-in needs emailed codes), `FIELD_ENCRYPTION_KEY`, `CRON_SECRET`, `TRUST_PROXY=1` on Vercel, `ORIGIN_SECRET` when the API has its own address, and a random `JWT_ACCESS_SECRET` (`openssl rand -base64 48`)
+- [ ] Run ClamAV (`CLAMAV_HOST`, `CLAMAV_REQUIRED=true`) wherever you can host it; on Vercel uploads rely on the built-in inspection only
+- [ ] Raise **Settings → Security → Minimum password length** to 12 on existing installations (new ones default to 12)
 
 - [ ] HTTPS everywhere, with `TRUST_PROXY` set correctly
 - [ ] Least-privilege database user, TLS, and restricted network access
@@ -153,7 +162,7 @@ Set these with your HR and legal advisers. Current behaviour:
 ## Known limits
 
 - **Payroll covers active employees and does not calculate pay.** It prepares day counts for your payroll process. People deactivated during a month are left out.
-- **Buttons in approval emails work for anyone holding the email,** for 7 days or until used. They confirm on a page first and re-check the approver's current rights, but do not forward these emails. Turn off email to remove them.
+- **Buttons in approval emails work for anyone holding the email,** for 48 hours or until used. They confirm on a page first and re-check the approver's current rights, but do not forward these emails. Turn off email to remove them.
 - **The app installs on phones only over HTTPS.** It has no offline mode.
 - **Rate limits are per process.** They are held in memory, so with several instances each has its own count. Use a shared store such as Redis for `express-rate-limit`, or enforce limits at the proxy.
 - **Outlook and Teams have not been tested against a live Microsoft organisation.** The test suite uses a simulated Microsoft service. Apply for and approve a day of leave for one person, then check their calendar and Teams status, before relying on it. Teams can take a few minutes to update.

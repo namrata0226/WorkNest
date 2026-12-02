@@ -1,4 +1,5 @@
 import { useState } from 'react';
+import { useAuth } from '../context/AuthContext';
 import { Card, DataTable, InfiniteLoader, Note, PageHeader, Select, TypeTag } from '../components/ui';
 import { useFetch } from '../hooks/useFetch';
 import { useInfiniteFetch } from '../hooks/useInfiniteFetch';
@@ -51,12 +52,19 @@ export function LedgerTable({ rows, loading, showActor }: { rows: LedgerRow[] | 
   );
 }
 
-export const yearOptions = () => {
+/**
+ * Next year back to the year the person joined, newest first, so their whole leave history can be opened.
+ * Without a joining date (or for company-wide pages) it falls back to the last few years.
+ */
+export const yearOptions = (joiningDate?: string | null) => {
   const y = currentYear();
-  return [y + 1, y, y - 1, y - 2];
+  const joined = joiningDate ? Number(joiningDate.slice(0, 4)) : NaN;
+  const from = Number.isInteger(joined) && joined >= 2000 ? Math.min(joined, y) : y - 2;
+  return Array.from({ length: y + 1 - from + 1 }, (_, i) => y + 1 - i);
 };
 
 export function BalancesPage() {
+  const { user } = useAuth();
   const [year, setYear] = useState(currentYear());
   const balances = useFetch<BalanceRow[]>('/leave-balances/my', { year });
   const ledger = useInfiniteFetch<LedgerRow[]>('/leave-balances/my/transactions', { year }, { limit: 20 });
@@ -68,7 +76,7 @@ export function BalancesPage() {
         subtitle="Every change is recorded below"
         actions={
           <Select aria-label="Year" value={year} onChange={(e) => { setYear(Number(e.target.value)); }}>
-            {yearOptions().map((y) => <option key={y} value={y}>{y}</option>)}
+            {yearOptions(user?.employee?.joiningDate).map((y) => <option key={y} value={y}>{y}</option>)}
           </Select>
         }
       />

@@ -136,7 +136,7 @@ const settingsSchema = new Schema<ICompanySettings>(
     security: {
       maxFailedLogins: { type: Number, default: 3, min: 1 },
       lockoutMinutes: { type: Number, default: 15, min: 1 },
-      minPasswordLength: { type: Number, default: 10, min: 8 },
+      minPasswordLength: { type: Number, default: 12, min: 8 },
     },
     notifications: {
       emailEnabled: { type: Boolean, default: false },

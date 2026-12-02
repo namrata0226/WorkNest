@@ -7,12 +7,13 @@ import { logger } from '../config/logger';
 import { permissionsFor } from '../constants';
 import { JWT_ISSUER } from '../middleware/auth';
 import { Employee } from '../models/Employee';
-import { ILoginChallenge, LoginChallenge, PasswordResetToken, Session } from '../models/Session';
+import { ILoginChallenge, LoginChallenge, LoginThrottle, PasswordResetToken, Session } from '../models/Session';
 import { IUser, User } from '../models/User';
 import { AppError, unauthorized, unprocessable } from '../utils/errors';
 import { audit, RequestContext } from './audit';
 import { sendEmail } from './email';
 import { hashOtp, maskEmail, newOtp, otpDelivery, otpMatches } from './otp';
+import { passwordProblem, PasswordOwner } from './passwordPolicy';
 import { getSettings } from './settings';
 
 const ARGON_OPTIONS = { type: argon2.argon2id as 2, memoryCost: env.isTest ? 2 ** 12 : 2 ** 16, timeCost: env.isTest ? 2 : 3, parallelism: 1 };
@@ -30,10 +31,18 @@ const newToken = () => randomBytes(32).toString('base64url');
 let dummyHash: Promise<string> | null = null;
 const getDummyHash = () => (dummyHash ??= hashPassword(randomBytes(16).toString('hex')));
 
-export async function assertPasswordStrength(password: string): Promise<void> {
+export async function assertPasswordStrength(password: string, owner: PasswordOwner = {}): Promise<void> {
   const { security } = await getSettings();
   if (password.length < security.minPasswordLength) throw unprocessable(`Password must be at least ${security.minPasswordLength} characters`, 'WEAK_PASSWORD');
-  if (!/[A-Za-z]/.test(password) || !/\d/.test(password)) throw unprocessable('Password must contain letters and numbers', 'WEAK_PASSWORD');
+  const problem = passwordProblem(password, owner);
+  if (problem) throw unprocessable(problem, 'WEAK_PASSWORD');
+}
+
+/** The name and email a password must not contain. */
+async function ownerOf(userId: Types.ObjectId): Promise<PasswordOwner> {
+  const user = await User.findById(userId).select('email employee').lean<IUser>();
+  const employee = user?.employee ? await Employee.findById(user.employee).select('fullName').lean<{ fullName: string }>() : null;
+  return { email: user?.email, name: employee?.fullName };
 }
 
 export function signAccessToken(userId: Types.ObjectId, sessionId: Types.ObjectId): string {
@@ -84,12 +93,12 @@ export interface LoginChallengeResult {
  */
 export async function login(ctx: RequestContext, email: string, password: string, userAgent?: string): Promise<LoginChallengeResult> {
   const user = await User.findOne({ email: email.toLowerCase() }).select('+passwordHash').lean<IUser>();
+  const settings = await getSettings();
   if (!user) {
     await argon2.verify(await getDummyHash(), password);
-    throw unauthorized(INVALID_LOGIN, 'INVALID_CREDENTIALS');
+    return unknownEmailFailure(ctx, email, settings.security);
   }
 
-  const settings = await getSettings();
   const valid = await argon2.verify(user.passwordHash, password);
 
   if (!user.isActive) {
@@ -111,6 +120,7 @@ export async function login(ctx: RequestContext, email: string, password: string
       await User.updateOne({ _id: user._id }, { lockUntil, failedLoginAttempts: 0 });
       await LoginChallenge.updateMany({ user: user._id, consumedAt: null }, { consumedAt: new Date() });
       await audit(ctx, { action: 'ACCOUNT_LOCKED', category: 'SECURITY', entityType: 'User', entityId: user._id, actorEmail: user.email, summary: 'Locked after repeated failed logins' });
+      notifyLocked(user.email, settings.security.lockoutMinutes);
       throw lockedError(lockUntil);
     }
     // Same answer as an unknown email, so the response does not reveal which accounts exist.
@@ -130,6 +140,42 @@ export async function login(ctx: RequestContext, email: string, password: string
   await audit(ctx, { action: 'LOGIN_PASSWORD_OK', category: 'SECURITY', entityType: 'User', entityId: user._id, actorEmail: user.email, summary: 'Password accepted; waiting for one-time code' });
 
   return { challengeToken, expiresAt: expiresAt.toISOString(), destination: maskEmail(user.email) };
+}
+
+/**
+ * A wrong password for an email with no account. It is counted and locked exactly like a real account,
+ * with the same number of writes, so neither the answer nor its timing shows whether the account exists.
+ */
+async function unknownEmailFailure(ctx: RequestContext, email: string, security: { maxFailedLogins: number; lockoutMinutes: number }): Promise<never> {
+  const emailHash = hashToken(email.trim().toLowerCase());
+  const now = new Date();
+  const lockMs = security.lockoutMinutes * 60_000;
+  const existing = await LoginThrottle.findOne({ emailHash }).lean();
+  if (existing?.lockUntil && existing.lockUntil > now) {
+    await audit(ctx, { action: 'LOGIN_FAILED', category: 'SECURITY', entityType: 'User', actorEmail: email, summary: 'Account locked' });
+    throw lockedError(existing.lockUntil);
+  }
+  const updated = await LoginThrottle.findOneAndUpdate(
+    { emailHash },
+    { $inc: { failures: 1 }, $set: { lockUntil: null, expiresAt: new Date(now.getTime() + Math.max(lockMs, 60 * 60_000)) } },
+    { upsert: true, returnDocument: 'after' },
+  ).lean();
+  await audit(ctx, { action: 'LOGIN_FAILED', category: 'SECURITY', entityType: 'User', actorEmail: email, summary: 'Unknown email' });
+  if ((updated?.failures ?? 0) >= security.maxFailedLogins) {
+    const lockUntil = new Date(now.getTime() + lockMs);
+    await LoginThrottle.updateOne({ emailHash }, { failures: 0, lockUntil, expiresAt: new Date(lockUntil.getTime() + 60_000) });
+    throw lockedError(lockUntil);
+  }
+  throw unauthorized(INVALID_LOGIN, 'INVALID_CREDENTIALS');
+}
+
+/** Tells the owner their account was locked, in case it was not them. Not awaited, so the answer's timing stays the same. */
+function notifyLocked(to: string, minutes: number) {
+  void sendEmail({
+    to,
+    subject: 'Your WorkNest account was locked',
+    text: `Someone entered the wrong password for your WorkNest account several times, so sign-in is paused for ${minutes} minutes.\n\nIf this was you, wait and try again, or reset your password. If it was not you, reset your password now and tell HR. HR can also unlock your account.`,
+  }).catch((err) => logger.warn({ err }, 'Lockout email failed'));
 }
 
 async function openChallenge(challengeToken: string) {
@@ -316,7 +362,10 @@ export async function forgotPassword(ctx: RequestContext, email: string): Promis
 }
 
 export async function resetPassword(ctx: RequestContext, token: string, password: string): Promise<void> {
-  await assertPasswordStrength(password);
+  // Checked before the link is used up, so a refused password can be corrected with the same link.
+  const pending = await PasswordResetToken.findOne({ tokenHash: hashToken(token), usedAt: null, expiresAt: { $gt: new Date() } }).lean();
+  if (!pending) throw new AppError(400, 'INVALID_RESET_TOKEN', 'This link is invalid or has expired');
+  await assertPasswordStrength(password, await ownerOf(pending.user));
   // Claiming the token atomically means it works once even under concurrent submissions.
   const record = await PasswordResetToken.findOneAndUpdate(
     { tokenHash: hashToken(token), usedAt: null, expiresAt: { $gt: new Date() } },
@@ -336,7 +385,7 @@ export async function changePassword(ctx: RequestContext, current: string, next:
   const userId = ctx.auth!.userId;
   const user = await User.findById(userId).select('+passwordHash').lean<IUser>();
   if (!user || !(await argon2.verify(user.passwordHash, current))) throw unprocessable('The current password is incorrect', 'INVALID_PASSWORD');
-  await assertPasswordStrength(next);
+  await assertPasswordStrength(next, await ownerOf(userId));
   await User.updateOne({ _id: userId }, { passwordHash: await hashPassword(next), passwordChangedAt: new Date(), mustChangePassword: false });
   // Every other device is signed out; this session stays.
   await Session.updateMany({ user: userId, revokedAt: null, _id: { $ne: ctx.auth!.sessionId } }, { revokedAt: new Date(), revokedReason: 'PASSWORD_CHANGED' });

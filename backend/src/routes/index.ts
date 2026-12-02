@@ -63,6 +63,7 @@ export function buildApiRouter(limits: ReturnType<typeof createLimiters>): Route
   employees.put('/:id', requirePermission(P.EMPLOYEES_WRITE), validate({ params: idParams, body: v.employeeUpdateBody }), employeeC.update);
   employees.patch('/:id/status', requirePermission(P.EMPLOYEES_WRITE), validate({ params: idParams, body: v.employeeStatusBody }), employeeC.setStatus);
   employees.post('/:id/activation-link', limits.sensitive, requirePermission(P.EMPLOYEES_WRITE), validate({ params: idParams }), employeeC.sendActivation);
+  employees.post('/:id/unlock', limits.sensitive, requirePermission(P.EMPLOYEES_WRITE), validate({ params: idParams }), employeeC.unlockSignIn);
   api.use('/employees', employees);
 
   /* Departments and locations. Names are readable by everyone; editing needs org:manage. */
